@@ -230,6 +230,14 @@ app.get('*', async (c) => {
     const objHeadResp = await env.R2.head(r2objectName);
 
     if (objHeadResp === null) {
+        // Instead of spamming S3 with requests, just return 404 at this point
+        if (s3objectName.startsWith('runs/')) {
+            const resp = new Response(`Object ${s3objectName} not found`, { status: 404 });
+            c.executionCtx.waitUntil(cache.put(cacheKey, resp.clone()));
+            console.log(`R2 miss for ${r2objectName}, not checking S3`);
+            return resp;
+        }
+
         const fingerprintExceedsLimits = await checkFingerprintUsage(env, req.raw);
         if (fingerprintExceedsLimits) {
             console.log(`Download limit exceeded for ${req.header('CF-Connecting-IP')}`);
