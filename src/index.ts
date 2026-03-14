@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { cache } from 'hono/cache';
+import { cors } from 'hono/cors';
 import { AwsClient } from 'aws4fetch';
 
 // Define environment interface
@@ -150,6 +151,66 @@ async function generateR2PresignedUrl(env: Env, objectName: string): Promise<str
     return signedRequest.url;
 }
 
+// Serve PMTiles directly from R2 with range request and CORS support
+async function handlePmtiles(c: any, env: Env, r2objectName: string): Promise<Response> {
+    const req = c.req;
+
+    // Parse Range header
+    const rangeHeader = req.header('Range');
+    let r2Options: R2GetOptions = {};
+    if (rangeHeader) {
+        const match = rangeHeader.match(/^bytes=(\d+)-(\d+)?$/);
+        if (match) {
+            const offset = parseInt(match[1], 10);
+            const end = match[2] ? parseInt(match[2], 10) : undefined;
+            r2Options.range = end !== undefined
+                ? { offset, length: end - offset + 1 }
+                : { offset };
+        }
+    }
+
+    if (req.method === 'HEAD') {
+        const head = await env.R2.head(r2objectName);
+        if (!head) {
+            return c.text('Not Found', 404);
+        }
+        return new Response(null, {
+            status: 200,
+            headers: {
+                'Content-Length': head.size.toString(),
+                'Content-Type': 'application/octet-stream',
+                'Accept-Ranges': 'bytes',
+                'ETag': head.etag,
+            },
+        });
+    }
+
+    const obj = await env.R2.get(r2objectName, r2Options);
+    if (!obj) {
+        return c.text('Not Found', 404);
+    }
+
+    const headers: Record<string, string> = {
+        'Content-Type': 'application/octet-stream',
+        'Accept-Ranges': 'bytes',
+        'ETag': obj.etag,
+        'Cache-Control': 'public, max-age=86400',
+    };
+
+    if (rangeHeader && r2Options.range) {
+        const range = r2Options.range as { offset: number; length?: number };
+        const start = range.offset;
+        const length = range.length || (obj.size);
+        const end = start + length - 1;
+        headers['Content-Range'] = `bytes ${start}-${end}/${obj.size}`;
+        headers['Content-Length'] = length.toString();
+        return new Response(obj.body, { status: 206, headers });
+    }
+
+    headers['Content-Length'] = obj.size.toString();
+    return new Response(obj.body, { status: 200, headers });
+}
+
 // Create Hono app
 const app = new Hono<{ Bindings: Env }>();
 
@@ -163,23 +224,36 @@ app.use(async (c, next) => {
     await next();
 });
 
-// Cache middleware
-app.use('*', cache({
-    cacheName: 'default',
-    cacheControl: 'public, max-age=3600',
-}));
+// Hono cache middleware for non-pmtiles responses.
+// PMTiles are skipped here because this middleware doesn't handle Range requests;
+// they still get edge-cached via Cache-Control headers set in handlePmtiles.
+app.use('*', async (c, next) => {
+    if (new URL(c.req.url).pathname.endsWith('.pmtiles')) {
+        return next();
+    }
+    return cache({
+        cacheName: 'default',
+        cacheControl: 'public, max-age=3600',
+    })(c, next);
+});
+
+// CORS middleware for PMTiles range requests
+app.use('*', async (c, next) => {
+    if (new URL(c.req.url).pathname.endsWith('.pmtiles')) {
+        return cors({
+            origin: '*',
+            allowMethods: ['GET', 'HEAD', 'OPTIONS'],
+            allowHeaders: ['Range'],
+            exposeHeaders: ['Content-Length', 'Content-Range', 'Accept-Ranges'],
+            maxAge: 86400,
+        })(c, next);
+    }
+    return next();
+});
 
 // Main handler
-app.get('*', async (c) => {
+app.on(['GET', 'HEAD'], '*', async (c) => {
     const { req, env } = c;
-    const cache = caches.default;
-    const cacheKey = new Request(req.url, req);
-    const overallCacheResponse = await cache.match(cacheKey);
-
-    if (overallCacheResponse) {
-        console.log('Cache matched');
-        return overallCacheResponse;
-    }
 
     const url = new URL(req.url);
     const hostName = url.hostname;
@@ -188,23 +262,17 @@ app.get('*', async (c) => {
 
     // Block requests with control characters or non-ASCII characters
     if (/[\x00-\x1F\x7F-\xFF]/.test(s3objectName) || /%[0-1][0-9A-Fa-f]/.test(s3objectName)) {
-        const resp = new Response(`Invalid request`, { status: 400 });
-        c.executionCtx.waitUntil(cache.put(cacheKey, resp.clone()));
-        return resp;
+        return c.text('Invalid request', 400);
     }
 
     const config = hostToBucketMapping[hostName];
     if (!config) {
-        const resp = new Response(`Unknown host`, { status: 404 });
-        c.executionCtx.waitUntil(cache.put(cacheKey, resp.clone()));
-        return resp;
+        return c.text('Unknown host', 404);
     }
 
     if (s3objectName == '' || s3objectName.endsWith('/')) {
         if (config.block_root) {
-            const resp = new Response(`Bad Request`, { status: 400 });
-            c.executionCtx.waitUntil(cache.put(cacheKey, resp.clone()));
-            return resp;
+            return c.text('Bad Request', 400);
         }
 
         if (config.index_file && (s3objectName == '' || s3objectName.endsWith('/'))) {
@@ -216,15 +284,26 @@ app.get('*', async (c) => {
     const r2objectName = r2prefix + s3objectName;
 
     if (r2objectName === '') {
-        const resp = new Response(`Bad Request`, { status: 400 });
-        c.executionCtx.waitUntil(cache.put(cacheKey, resp.clone()));
-        return resp;
+        return c.text('Bad Request', 400);
     }
 
+    // Serve .pmtiles directly from R2 with range request support
+    if (s3objectName.endsWith('.pmtiles')) {
+        return handlePmtiles(c, env, r2objectName);
+    }
+
+    // For non-pmtiles, only allow GET
     if (req.method !== 'GET') {
-        const resp = new Response(`Method Not Allowed`, { status: 405 });
-        c.executionCtx.waitUntil(cache.put(cacheKey, resp.clone()));
-        return resp;
+        return c.text('Method Not Allowed', 405);
+    }
+
+    const cache = caches.default;
+    const cacheKey = new Request(req.url, req);
+    const overallCacheResponse = await cache.match(cacheKey);
+
+    if (overallCacheResponse) {
+        console.log('Cache matched');
+        return overallCacheResponse;
     }
 
     const objHeadResp = await env.R2.head(r2objectName);
