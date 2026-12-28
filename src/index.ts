@@ -369,6 +369,12 @@ app.on(['GET', 'HEAD'], '*', async (c) => {
             return resp;
         }
 
+        // Anything else that isn't the object (403, 500, ...) must not be saved to R2 as if it were
+        if (!s3Object.ok) {
+            console.log(`S3 returned ${s3Object.status} for s3://${config.s3_bucket}/${s3objectName}`);
+            return new Response('Upstream error', { status: s3Object.status });
+        }
+
         const customMetadata = {};
         const redirectTo = s3Object.headers.get(amzRedirectLocationHeaderName);
         if (redirectTo) {
