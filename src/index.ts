@@ -38,6 +38,8 @@ const hostToBucketMapping = {
         s3_bucket: 'results.openaddresses.io',
         index_file: 'index.html',
         cache_control: 'public, max-age=604800, immutable',
+        // Pages here use relative links, which break if the browser is redirected to R2
+        serve_direct: true,
     },
     'data.openaddresses.io': {
         s3_bucket: 'data.openaddresses.io',
@@ -411,6 +413,24 @@ app.on(['GET', 'HEAD'], '*', async (c) => {
     if (objHeadResp.customMetadata[amzRedirectLocationHeaderName]) {
         console.log(`R2 says to redirect to ${objHeadResp.customMetadata[amzRedirectLocationHeaderName]}`);
         const resp = Response.redirect(objHeadResp.customMetadata[amzRedirectLocationHeaderName], 302);
+        c.executionCtx.waitUntil(cache.put(cacheKey, resp.clone()));
+        return resp;
+    }
+
+    if (config.serve_direct) {
+        const object = await env.R2.get(r2objectName);
+        if (object === null) {
+            return c.text('Not Found', 404);
+        }
+
+        const headers = new Headers();
+        object.writeHttpMetadata(headers);
+        headers.set('etag', object.httpEtag);
+        headers.set('cache-control', config.cache_control);
+        const resp = new Response(object.body, {
+            headers,
+            encodeBody: object.httpMetadata?.contentEncoding ? 'manual' : 'automatic',
+        });
         c.executionCtx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
     }
